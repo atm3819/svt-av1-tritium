@@ -131,11 +131,15 @@ When no output path is given, the encoder derives one from the input file name (
 
 - `--fgs-seed` *comma-separated seeds, or -1*
 
-Sets the film grain random seed(s) used for grain synthesis. Multiple seeds are cycled in display order; `-1` selects the built-in seed pool. Default is unset (legacy seed).
+Sets the film grain random seed(s) used for grain synthesis. Multiple seeds are cycled in display order; `-1` selects the built-in seed pool, which reduces repeating grain patterns. Default is unset (legacy seed).
 
 - `--film-grain -1`
 
-Enables automatic film grain analysis: the encoder estimates the grain strength from the source and applies film grain synthesis automatically. `0` disables film grain, and `1` to `50` set a manual denoising strength.
+Enables automatic film grain analysis: the encoder estimates the grain strength from the source and applies film grain synthesis automatically. `0` disables film grain, and `1` to `50` set a manual denoising strength. Use it with `--fgs-seed -1` to reduce repeating grain patterns across frames.
+
+- `--fgs-multiplier` *0 to 2*
+
+Scales the synthesized grain amplitude for automatic film grain (`--film-grain -1`) only. The default is 1; `0` disables grain synthesis.
 
 - `--enable-tf 3`
 
@@ -288,7 +292,7 @@ Restricts available transform sizes to a maximum of 32x32 or 64x64 pixels. Can h
 
 - `--adaptive-film-grain` *0 and 1* (**[Merged to Mainline](https://gitlab.com/AOMediaCodec/SVT-AV1/-/merge_requests/2347)**)
 
-Adaptively varies the film grain blocksize based on the resolution of the input video. Often greatly improves the consistency of film grain in the output video, reducing grain patterns.
+Adaptively varies the film grain blocksize based on the resolution of the input video. Often greatly improves the consistency of film grain in the output video, reducing grain patterns. Disabled by default.
 
 - `Odd dimension encoding support` (**[Merged to Mainline](https://gitlab.com/AOMediaCodec/SVT-AV1/-/merge_requests/2350)**)
 
@@ -340,6 +344,7 @@ SVT-AV1-Tritium Defaults:
 
 - `--scd 1` by default.
 - `--auto-tiling 1` by default.
+- `--adaptive-film-grain 0` by default.
 - `--qm-min 4` by default (SVT-AV1-HDR uses 6).
 - `--qm-max 15` by default (SVT-AV1-HDR uses 10).
 
