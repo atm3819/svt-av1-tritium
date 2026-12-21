@@ -1460,6 +1460,23 @@ typedef struct EbSvtAv1EncConfiguration {
      */
     float mc_denoise_comp_sharp;
 
+    /**
+     * @brief Fast encoder motion-search mode.
+     * 0: full-quality motion search (default).
+     * 1: use fast encoder ME heuristics and chained multi-frame MV reuse for all inputs and, for >8-bit inputs,
+     *    run motion-search prefilter/pyramid/ME on 8-bit MSB planes while
+     *    keeping compensation and degrain at native bit depth.
+     * Default is 0.
+     */
+    uint32_t mc_denoise_fast;
+
+    /**
+     * @brief Soft budget for live mc-denoise slab allocations in MiB.
+     * 0 selects an automatic budget based on resolution and temporal radius.
+     * Default is 0.
+     */
+    uint32_t mc_denoise_mem_limit;
+
     /* The padding reserve is exhausted; this public struct no longer keeps
      * ABI compatibility with older releases. */
 } EbSvtAv1EncConfiguration;

@@ -4,13 +4,11 @@ SVT-AV1-Tritium is a fork of SVT-AV1-HDR aiming to incorporate features from SVT
 
 SVT-AV1-Tritium (and SVT-AV1-HDR) is the Scalable Video Technology for AV1 (SVT-AV1 Encoder) with perceptual enhancements for psychovisually optimal SDR and HDR AV1 encoding. The goal is to create the best encoding implementation for perceptual quality with AV1, with additional optimizations for HDR encoding and content with film grain.
 
-Expect diverged history when running `git pull` due to rebasing against SVT-AV1-HDR.
-
 ## Downloads
 
-Currently, there is [HandBrake](https://github.com/Uranite/HandBrake-SVT-AV1-Tritium?tab=readme-ov-file#downloads-and-build-status) build with SVT-AV1-Tritium available.
+Currently, there are [HandBrake](https://github.com/Uranite/HandBrake-SVT-AV1-Tritium?tab=readme-ov-file#downloads-and-build-status) and [ffmpeg](https://github.com/Uranite/FFmpeg-Builds-SVT-AV1-Tritium) builds with SVT-AV1-Tritium available.
 
-Additionally, standalone EncApp builds optimized with LTO + PGO can be found [here](https://github.com/juliobbv-p/svt-av1-hdr/releases), provided by [build-svt-av1](https://github.com/Akatmks/build-svt-av1).
+Additionally, standalone EncApp builds optimized with LTO + PGO can be found [here](https://github.com/Uranite/svt-av1-tritium/releases), provided by [build-svt-av1](https://github.com/Akatmks/build-svt-av1).
 
 ## Quick Overview
 

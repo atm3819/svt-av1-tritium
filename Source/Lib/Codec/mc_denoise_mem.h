@@ -21,6 +21,8 @@ typedef struct McdBufPoolStats {
     uint64_t evictions;
     size_t   cached_bytes;
     size_t   peak_cached_bytes;
+    size_t   live_bytes;
+    size_t   peak_live_bytes;
 } McdBufPoolStats;
 
 // Creates a thread-safe 64-byte aligned size-class slab pool.
@@ -35,6 +37,9 @@ void* svt_mcd_buf_pool_acquire(McdBufPool* pool, size_t bytes);
 // Releases a buffer acquired from svt_mcd_buf_pool_acquire(pool, ...).
 // Safe with ptr == NULL or pool == NULL. Never mix with malloc/free.
 void svt_mcd_buf_pool_release(McdBufPool* pool, void* ptr);
+
+// Lock-free read of currently live (checked-out) slab bytes.
+size_t svt_mcd_buf_pool_live_bytes(const McdBufPool* pool);
 
 void svt_mcd_buf_pool_get_stats(const McdBufPool* pool, McdBufPoolStats* out);
 

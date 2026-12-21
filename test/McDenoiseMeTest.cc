@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -13,6 +14,7 @@
 
 extern "C" {
 #include "mc_denoise.h"
+#include "mc_denoise_internal.h"
 #include "common_dsp_rtcd.h"
 }
 
@@ -582,6 +584,266 @@ TEST(McDenoiseMeTest, NonSquareBlksizeWithoutExplicitOverlapAndZeroOverlapVWork)
     const int32_t      deltas[1]  = {1};
     ASSERT_EQ(svt_mcd_degrain_frame_cfg(&cur.fr, refs, results, deltas, 1, &pipe.degrain, dst), MCD_SUCCESS);
     svt_mcd_me_result_free(&res);
+}
+
+TEST(McDenoiseMeTest, ParallelRecalcAndInvertAndRefineMatchSerialAndSimdParity) {
+    RtcdGuard      guard;
+    const uint32_t W = 320, H = 288;
+    const double   sx = 2.5, sy = -1.5;
+
+    PaddedFrame cur(W, H, 8, 32, 32);
+    PaddedFrame ref(W, H, 8, 32, 32);
+    cur.fill_shifted_texture(0.0, 0.0);
+    ref.fill_shifted_texture(-sx, -sy); /* ref(x + sx, y + sy) == cur(x, y) */
+    cur.build_caches(2, 2, 1);
+    ref.build_caches(2, 2, 1);
+
+    McdPool*    pool = nullptr;
+    McdBufPool* bp   = nullptr;
+    ASSERT_EQ(svt_mcd_pool_create(4u, &pool), MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_buf_pool_create(32ull * 1024ull * 1024ull, &bp), MCD_SUCCESS);
+
+    McdPipelineConfig pipe;
+    svt_mcd_pipeline_set_defaults(&pipe);
+    pipe.analyse.blksize          = 16;
+    pipe.analyse.blksizev         = 16;
+    pipe.analyse.overlap          = 8;
+    pipe.analyse.overlapv         = 8;
+    pipe.analyse.overlap_explicit = true;
+    pipe.analyse.satd             = true;
+    pipe.analyse.mvlambda         = 100;
+
+    McdRecalcCfg rcfg{};
+    rcfg.thsad            = 200;
+    rcfg.smooth           = true;
+    rcfg.blksize          = 8;
+    rcfg.blksizev         = 8;
+    rcfg.overlap          = 4;
+    rcfg.overlapv         = 4;
+    rcfg.overlap_explicit = true;
+    rcfg.search           = MCD_SEARCH_HEX2;
+    rcfg.searchparam      = 2;
+    rcfg.mvlambda         = 100;
+    rcfg.chroma           = true;
+    rcfg.pnew             = 25;
+    rcfg.meander          = true;
+    rcfg.satd             = true;
+
+    McdMeResult *rec_ser = nullptr, *rec_par = nullptr, *rec_c = nullptr;
+    ASSERT_EQ(
+        svt_mcd_me_analyze_fast_ex(&cur.fr, &ref.fr, 1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, nullptr, &rec_ser),
+        MCD_SUCCESS);
+    ASSERT_EQ(
+        svt_mcd_me_analyze_fast_ex(&cur.fr, &ref.fr, 1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, pool, &rec_par),
+        MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_me_recalculate_cfg_ex(&cur.fr, &ref.fr, &rcfg, &pipe.degrain, true, nullptr, nullptr, rec_ser),
+              MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_me_recalculate_cfg_ex(&cur.fr, &ref.fr, &rcfg, &pipe.degrain, true, nullptr, pool, rec_par),
+              MCD_SUCCESS);
+
+    ASSERT_EQ(rec_ser->n_blks_x, rec_par->n_blks_x);
+    ASSERT_EQ(rec_ser->n_blks_y, rec_par->n_blks_y);
+    const uint32_t n_rec = rec_ser->n_blks_x * rec_ser->n_blks_y;
+    for (uint32_t i = 0; i < n_rec; ++i) {
+        EXPECT_EQ(rec_ser->vecs[i].x, rec_par->vecs[i].x);
+        EXPECT_EQ(rec_ser->vecs[i].y, rec_par->vecs[i].y);
+        EXPECT_EQ(rec_ser->vecs[i].sad, rec_par->vecs[i].sad);
+    }
+
+    svt_aom_setup_common_rtcd_internal(0);
+    ASSERT_EQ(
+        svt_mcd_me_analyze_fast_ex(&cur.fr, &ref.fr, 1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, pool, &rec_c),
+        MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_me_recalculate_cfg_ex(&cur.fr, &ref.fr, &rcfg, &pipe.degrain, true, nullptr, pool, rec_c),
+              MCD_SUCCESS);
+    svt_aom_setup_common_rtcd_internal(mcd_test_hw_cpu_flags());
+    for (uint32_t i = 0; i < n_rec; ++i) {
+        EXPECT_EQ(rec_par->vecs[i].x, rec_c->vecs[i].x);
+        EXPECT_EQ(rec_par->vecs[i].y, rec_c->vecs[i].y);
+        EXPECT_EQ(rec_par->vecs[i].sad, rec_c->vecs[i].sad);
+    }
+
+    // Forward ME ref -> cur, then invert_and_refine to recover cur -> ref
+    McdMeResult* fwd = nullptr;
+    ASSERT_EQ(
+        svt_mcd_me_analyze_fast_ex(&ref.fr, &cur.fr, -1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, pool, &fwd),
+        MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_me_recalculate_cfg_ex(&ref.fr, &cur.fr, &rcfg, &pipe.degrain, true, nullptr, pool, fwd),
+              MCD_SUCCESS);
+
+    McdMeResult *inv_ser = nullptr, *inv_par = nullptr, *inv_c = nullptr;
+    ASSERT_EQ(svt_mcd_me_invert_and_refine(&cur.fr, &ref.fr, fwd, &pipe.analyse, &rcfg, &pipe.degrain, bp, nullptr, &inv_ser),
+              MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_me_invert_and_refine(&cur.fr, &ref.fr, fwd, &pipe.analyse, &rcfg, &pipe.degrain, bp, pool, &inv_par),
+              MCD_SUCCESS);
+
+    svt_aom_setup_common_rtcd_internal(0);
+    ASSERT_EQ(svt_mcd_me_invert_and_refine(&cur.fr, &ref.fr, fwd, &pipe.analyse, &rcfg, &pipe.degrain, bp, pool, &inv_c),
+              MCD_SUCCESS);
+    svt_aom_setup_common_rtcd_internal(mcd_test_hw_cpu_flags());
+
+    ASSERT_EQ(inv_ser->n_blks_x, inv_par->n_blks_x);
+    ASSERT_EQ(inv_ser->n_blks_y, inv_par->n_blks_y);
+    for (uint32_t i = 0; i < n_rec; ++i) {
+        EXPECT_EQ(inv_ser->vecs[i].x, inv_par->vecs[i].x);
+        EXPECT_EQ(inv_ser->vecs[i].y, inv_par->vecs[i].y);
+        EXPECT_EQ(inv_ser->vecs[i].sad, inv_par->vecs[i].sad);
+        EXPECT_EQ(inv_par->vecs[i].x, inv_c->vecs[i].x);
+        EXPECT_EQ(inv_par->vecs[i].y, inv_c->vecs[i].y);
+        EXPECT_EQ(inv_par->vecs[i].sad, inv_c->vecs[i].sad);
+    }
+
+    const int32_t exp_x = static_cast<int32_t>(std::lround(sx * 2.0));
+    const int32_t exp_y = static_cast<int32_t>(std::lround(sy * 2.0));
+    std::vector<int32_t> xs, ys;
+    for (uint32_t by = 2; by + 2 < inv_par->n_blks_y; ++by) {
+        for (uint32_t bx = 2; bx + 2 < inv_par->n_blks_x; ++bx) {
+            const McdVector& v = inv_par->vecs[(size_t)by * inv_par->n_blks_x + bx];
+            xs.push_back(v.x);
+            ys.push_back(v.y);
+        }
+    }
+    std::sort(xs.begin(), xs.end());
+    std::sort(ys.begin(), ys.end());
+    EXPECT_NEAR(xs[xs.size() / 2], exp_x, 1);
+    EXPECT_NEAR(ys[ys.size() / 2], exp_y, 1);
+
+    svt_mcd_me_result_free(&rec_ser);
+    svt_mcd_me_result_free(&rec_par);
+    svt_mcd_me_result_free(&rec_c);
+    svt_mcd_me_result_free(&fwd);
+    svt_mcd_me_result_free(&inv_ser);
+    svt_mcd_me_result_free(&inv_par);
+    svt_mcd_me_result_free(&inv_c);
+    svt_mcd_buf_pool_destroy(&bp);
+    svt_mcd_pool_destroy(&pool, nullptr);
+}
+
+TEST(McDenoiseMeTest, ChainAndRefineAndFinestBandParallelMatchSerialAndSimdParity) {
+    RtcdGuard      guard;
+    const uint32_t W = 320, H = 560; // blksize=16 overlap=8 -> nby=69 (>= 2 bands of 32)
+    McdPool*       pool = nullptr;
+    McdBufPool*    bp   = nullptr;
+    ASSERT_EQ(svt_mcd_pool_create(4u, &pool), MCD_SUCCESS);
+    ASSERT_EQ(svt_mcd_buf_pool_create(64ull * 1024ull * 1024ull, &bp), MCD_SUCCESS);
+
+    McdPipelineConfig pipe;
+    svt_mcd_pipeline_set_defaults(&pipe);
+    pipe.analyse.blksize          = 16;
+    pipe.analyse.blksizev         = 16;
+    pipe.analyse.overlap          = 8;
+    pipe.analyse.overlapv         = 8;
+    pipe.analyse.overlap_explicit = true;
+    pipe.analyse.satd             = true;
+    pipe.analyse.mvlambda         = 100;
+
+    McdRecalcCfg rcfg{};
+    rcfg.thsad            = 200;
+    rcfg.smooth           = true;
+    rcfg.blksize          = 16;
+    rcfg.blksizev         = 16;
+    rcfg.overlap          = 8;
+    rcfg.overlapv         = 8;
+    rcfg.overlap_explicit = true;
+    rcfg.search           = MCD_SEARCH_HEX2;
+    rcfg.searchparam      = 2;
+    rcfg.mvlambda         = 100;
+    rcfg.chroma           = true;
+    rcfg.pnew             = 25;
+    rcfg.meander          = true;
+    rcfg.satd             = true;
+
+    for (uint32_t bd : {8u, 10u}) {
+        const double sx1 = 1.5, sy1 = -1.0;
+        const double sx2 = 3.0, sy2 = -2.0;
+
+        PaddedFrame f0(W, H, bd, 32, 32);
+        PaddedFrame f1(W, H, bd, 32, 32);
+        PaddedFrame f2(W, H, bd, 32, 32);
+        f0.fill_shifted_texture(0.0, 0.0);
+        f1.fill_shifted_texture(-sx1, -sy1);
+        f2.fill_shifted_texture(-sx2, -sy2);
+        f0.build_caches(2, 2, 1);
+        f1.build_caches(2, 2, 1);
+        f2.build_caches(2, 2, 1);
+
+        McdMeResult *a_ser = nullptr, *a_par = nullptr, *a_c = nullptr, *b_par = nullptr;
+        ASSERT_EQ(
+            svt_mcd_me_analyze_fast_ex(&f0.fr, &f1.fr, -1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, nullptr, &a_ser),
+            MCD_SUCCESS);
+        ASSERT_EQ(
+            svt_mcd_me_analyze_fast_ex(&f0.fr, &f1.fr, -1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, pool, &a_par),
+            MCD_SUCCESS);
+        ASSERT_EQ(
+            svt_mcd_me_analyze_fast_ex(&f1.fr, &f2.fr, -1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, pool, &b_par),
+            MCD_SUCCESS);
+
+        svt_aom_setup_common_rtcd_internal(0);
+        ASSERT_EQ(
+            svt_mcd_me_analyze_fast_ex(&f0.fr, &f1.fr, -1, &pipe.analyse, &pipe.degrain, true, nullptr, bp, pool, &a_c),
+            MCD_SUCCESS);
+        svt_aom_setup_common_rtcd_internal(mcd_test_hw_cpu_flags());
+
+        const uint32_t n_blks = a_ser->n_blks_x * a_ser->n_blks_y;
+        ASSERT_GE(a_ser->n_blks_y, 64u);
+        for (uint32_t i = 0; i < n_blks; ++i) {
+            EXPECT_EQ(a_ser->vecs[i].x, a_par->vecs[i].x) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(a_ser->vecs[i].y, a_par->vecs[i].y) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(a_ser->vecs[i].sad, a_par->vecs[i].sad) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(a_par->vecs[i].x, a_c->vecs[i].x) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(a_par->vecs[i].y, a_c->vecs[i].y) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(a_par->vecs[i].sad, a_c->vecs[i].sad) << "bd=" << bd << " i=" << i;
+        }
+
+        McdMeResult *ch_ser = nullptr, *ch_par = nullptr, *ch_c = nullptr;
+        ASSERT_EQ(
+            svt_mcd_me_chain_and_refine(&f0.fr, &f2.fr, a_par, b_par, 2u, &pipe.analyse, &rcfg, &pipe.degrain, bp, nullptr, &ch_ser),
+            MCD_SUCCESS);
+        ASSERT_EQ(
+            svt_mcd_me_chain_and_refine(&f0.fr, &f2.fr, a_par, b_par, 2u, &pipe.analyse, &rcfg, &pipe.degrain, bp, pool, &ch_par),
+            MCD_SUCCESS);
+
+        svt_aom_setup_common_rtcd_internal(0);
+        ASSERT_EQ(
+            svt_mcd_me_chain_and_refine(&f0.fr, &f2.fr, a_par, b_par, 2u, &pipe.analyse, &rcfg, &pipe.degrain, bp, pool, &ch_c),
+            MCD_SUCCESS);
+        svt_aom_setup_common_rtcd_internal(mcd_test_hw_cpu_flags());
+
+        for (uint32_t i = 0; i < n_blks; ++i) {
+            EXPECT_EQ(ch_ser->vecs[i].x, ch_par->vecs[i].x) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(ch_ser->vecs[i].y, ch_par->vecs[i].y) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(ch_ser->vecs[i].sad, ch_par->vecs[i].sad) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(ch_par->vecs[i].x, ch_c->vecs[i].x) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(ch_par->vecs[i].y, ch_c->vecs[i].y) << "bd=" << bd << " i=" << i;
+            EXPECT_EQ(ch_par->vecs[i].sad, ch_c->vecs[i].sad) << "bd=" << bd << " i=" << i;
+        }
+
+        const int32_t exp_x = static_cast<int32_t>(std::lround(sx2 * 2.0));
+        const int32_t exp_y = static_cast<int32_t>(std::lround(sy2 * 2.0));
+        std::vector<int32_t> xs, ys;
+        for (uint32_t by = 2; by + 2 < ch_par->n_blks_y; ++by) {
+            for (uint32_t bx = 2; bx + 2 < ch_par->n_blks_x; ++bx) {
+                const McdVector& v = ch_par->vecs[(size_t)by * ch_par->n_blks_x + bx];
+                xs.push_back(v.x);
+                ys.push_back(v.y);
+            }
+        }
+        std::sort(xs.begin(), xs.end());
+        std::sort(ys.begin(), ys.end());
+        EXPECT_NEAR(xs[xs.size() / 2], exp_x, 1);
+        EXPECT_NEAR(ys[ys.size() / 2], exp_y, 1);
+
+        svt_mcd_me_result_free(&a_ser);
+        svt_mcd_me_result_free(&a_par);
+        svt_mcd_me_result_free(&a_c);
+        svt_mcd_me_result_free(&b_par);
+        svt_mcd_me_result_free(&ch_ser);
+        svt_mcd_me_result_free(&ch_par);
+        svt_mcd_me_result_free(&ch_c);
+    }
+
+    svt_mcd_buf_pool_destroy(&bp);
+    svt_mcd_pool_destroy(&pool, nullptr);
 }
 
 } // namespace
